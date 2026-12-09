@@ -1,6 +1,9 @@
 package com.trd.client.render.ber;
 
 import com.hex.hexrender.direct.HexIrisBridge;
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.shaders.Uniform;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
@@ -9,10 +12,15 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.resources.ResourceLocation;
 import net.neoforged.neoforge.client.event.RegisterShadersEvent;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL12;
+import org.lwjgl.opengl.GL14;
+import org.lwjgl.opengl.GL30;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 
 /**
  * Dual-path volumetric beam shader & RenderType registry for Floodlight 2.0,
@@ -20,13 +28,15 @@ import java.io.IOException;
  * from {@code HexRenderTypes} in {@code hexrender-2.0.0.jar}.
  *
  * <ul>
- *   <li><b>Path A (Vanilla):</b> Custom per-pixel GLSL core shader {@code trd:floodlight_beam}
+ *   <li><b>Path A (Vanilla — shaders OFF):</b> Custom per-pixel GLSL core shader {@code trd:floodlight_beam}
  *       ({@link DefaultVertexFormat#NEW_ENTITY}, {@code ADDITIVE_TRANSPARENCY} GL_ONE/GL_ONE, ZERO vanilla fog,
- *       per-pixel Fresnel {@code ndv^2.2}, analytical Gaussian discs, and IGN dithering).</li>
- *   <li><b>Path B (Iris / Photon Shaders):</b> Falls back cleanly when {@link HexIrisBridge#hasActiveShaders()}
- *       is active to Iris-safe {@code RENDERTYPE_EYES_SHADER} ({@code gbuffers_spidereyes}, zero {@code alpha < 0.1}
- *       discard) + {@code TRANSLUCENT_TRANSPARENCY} ({@code SRC_ALPHA, ONE_MINUS_SRC_ALPHA}) with procedural
- *       pure-white + Gaussian-alpha textures and explicit fog suppression.</li>
+ *       per-pixel {@code sinTheta}-compensated Fresnel, analytical Gaussian discs, and IGN dithering) rendered
+ *       directly during the BlockEntity pass.</li>
+ *   <li><b>Path B (Iris / Shaderpacks — shaders ON):</b> Deferred to {@code RenderLevelStageEvent.Stage.AFTER_LEVEL}
+ *       after Iris {@code finalizeLevelRendering()} sets {@code isRenderingWorld = false} (preserving scene depth
+ *       in {@code mainRenderTarget} while bypassing shaderpack {@code gbuffers_spidereyes} blend-off / {@code a < 0.1}
+ *       discard). Runs {@code trd:floodlight_beam} directly onto the final frame (or falls back to pure-additive
+ *       {@code RENDERTYPE_EYES_SHADER} + {@code LIGHTNING_TRANSPARENCY} if {@code BEAM_SHADER == null}).</li>
  * </ul>
  */
 public final class FloodlightBeamShaders {
@@ -41,9 +51,26 @@ public final class FloodlightBeamShaders {
 
     public static ShaderInstance BEAM_SHADER;
 
+    // Cached optional shader uniforms (populated once on shader reload -> zero per-frame allocations)
+    private static Uniform UNIFORM_SHADER_MODE;
+    private static Uniform UNIFORM_BEAM_TIME;
+    private static Uniform UNIFORM_ATMOSPHERE_FACTOR;
+    private static Uniform UNIFORM_DEPTH_SOFT_ENABLED;
+    private static Uniform UNIFORM_DEPTH_SCREEN_SIZE;
+
+    // Lightweight private FBO/texture for spec-compliant once-per-frame scene depth copy (primitive ints -> 0 allocs)
+    private static int depthCopyFbo = 0;
+    private static int depthCopyTex = 0;
+    private static int depthCopyWidth = 0;
+    private static int depthCopyHeight = 0;
+    private static int depthCopyFormat = 0;
+
     private static final RenderType VANILLA_CONE_TYPE = BeamRenderTypes.createVanillaCone();
     private static final RenderType VANILLA_DISC_TYPE = BeamRenderTypes.createVanillaDisc();
     private static final RenderType VANILLA_ARC_TYPE = BeamRenderTypes.createVanillaArc();
+    private static final RenderType SHADER_POST_CONE_TYPE = BeamRenderTypes.createShaderPostCone();
+    private static final RenderType SHADER_POST_DISC_TYPE = BeamRenderTypes.createShaderPostDisc();
+    private static final RenderType SHADER_POST_ARC_TYPE = BeamRenderTypes.createShaderPostArc();
     private static final RenderType SHADER_CONE_TYPE = BeamRenderTypes.createShaderCone(CONE_FALLBACK_TEXTURE);
     private static final RenderType SHADER_DISC_TYPE = BeamRenderTypes.createShaderDisc(DISC_FALLBACK_TEXTURE);
 
@@ -63,7 +90,15 @@ public final class FloodlightBeamShaders {
                             ResourceLocation.fromNamespaceAndPath(MainRegistry.MOD_ID, "floodlight_beam"),
                             DefaultVertexFormat.NEW_ENTITY
                     ),
-                    shader -> BEAM_SHADER = shader
+                    shader -> {
+                        BEAM_SHADER = shader;
+                        UNIFORM_SHADER_MODE = shader.getUniform("ShaderMode");
+                        UNIFORM_BEAM_TIME = shader.getUniform("BeamTime");
+                        UNIFORM_ATMOSPHERE_FACTOR = shader.getUniform("AtmosphereFactor");
+                        UNIFORM_DEPTH_SOFT_ENABLED = shader.getUniform("DepthSoftEnabled");
+                        UNIFORM_DEPTH_SCREEN_SIZE = shader.getUniform("DepthScreenSize");
+                        resetPostLevelUniforms();
+                    }
             );
         } catch (IOException e) {
             LOGGER.error("Failed to load TRD floodlight volumetric beam shader (trd:floodlight_beam)", e);
@@ -102,6 +137,161 @@ public final class FloodlightBeamShaders {
         return useCustomShader ? VANILLA_ARC_TYPE : SHADER_DISC_TYPE;
     }
 
+    /**
+     * Post-tonemap Screen-blended RenderTypes for the deferred {@code AFTER_LEVEL} shaderpack pass.
+     * Leaves vanilla {@code VANILLA_CONE_TYPE} / {@code VANILLA_DISC_TYPE} / {@code VANILLA_ARC_TYPE} untouched.
+     */
+    public static RenderType postConeType(boolean useCustomShader) {
+        return useCustomShader ? SHADER_POST_CONE_TYPE : SHADER_CONE_TYPE;
+    }
+
+    public static RenderType postDiscType(boolean useCustomShader) {
+        return useCustomShader ? SHADER_POST_DISC_TYPE : SHADER_DISC_TYPE;
+    }
+
+    public static RenderType postArcType(boolean useCustomShader) {
+        return useCustomShader ? SHADER_POST_ARC_TYPE : SHADER_DISC_TYPE;
+    }
+
+    /**
+     * Configures cached {@code trd:floodlight_beam} shaderpack uniforms (zero per-frame allocations).
+     */
+    public static void setPostLevelUniforms(float shaderMode, float beamTime, float atmosphereFactor,
+                                            boolean depthSoftEnabled, int screenWidth, int screenHeight) {
+        if (UNIFORM_SHADER_MODE != null) {
+            UNIFORM_SHADER_MODE.set(shaderMode);
+        }
+        if (UNIFORM_BEAM_TIME != null) {
+            UNIFORM_BEAM_TIME.set(beamTime);
+        }
+        if (UNIFORM_ATMOSPHERE_FACTOR != null) {
+            UNIFORM_ATMOSPHERE_FACTOR.set(atmosphereFactor);
+        }
+        if (UNIFORM_DEPTH_SOFT_ENABLED != null) {
+            UNIFORM_DEPTH_SOFT_ENABLED.set(depthSoftEnabled ? 1.0f : 0.0f);
+        }
+        if (UNIFORM_DEPTH_SCREEN_SIZE != null) {
+            UNIFORM_DEPTH_SCREEN_SIZE.set((float) Math.max(1, screenWidth), (float) Math.max(1, screenHeight));
+        }
+    }
+
+    /**
+     * Resets optional shaderpack uniforms back to their vanilla defaults ({@code ShaderMode = 0.0}).
+     */
+    public static void resetPostLevelUniforms() {
+        setPostLevelUniforms(0.0f, 0.0f, 1.0f, false, 1, 1);
+    }
+
+    public static int getDepthCopyTexId() {
+        return depthCopyTex;
+    }
+
+    /**
+     * Copies {@code mainTarget}'s depth buffer once per frame into a private format-matched depth texture
+     * for soft scene-depth feathering without creating an OpenGL FBO read/write feedback loop.
+     * Reallocates ONLY on viewport resize or depth format change (zero steady-state allocations).
+     */
+    public static boolean copyMainDepthBuffer(RenderTarget mainTarget) {
+        if (mainTarget == null || mainTarget.width <= 0 || mainTarget.height <= 0) {
+            return false;
+        }
+        int srcDepthTex = mainTarget.getDepthTextureId();
+        if (srcDepthTex <= 0) {
+            return false;
+        }
+
+        int width = mainTarget.width;
+        int height = mainTarget.height;
+        int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        try {
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, srcDepthTex);
+            int srcFormat = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_INTERNAL_FORMAT);
+            if (srcFormat <= 0) {
+                srcFormat = GL14.GL_DEPTH_COMPONENT24;
+            }
+
+            if (depthCopyFbo == 0 || depthCopyTex == 0
+                    || depthCopyWidth != width || depthCopyHeight != height || depthCopyFormat != srcFormat) {
+                if (depthCopyFbo == 0) {
+                    depthCopyFbo = GL30.glGenFramebuffers();
+                }
+                if (depthCopyTex == 0) {
+                    depthCopyTex = GL11.glGenTextures();
+                }
+
+                int pixelFormat;
+                int pixelType;
+                int attachment;
+                if (srcFormat == GL30.GL_DEPTH24_STENCIL8) {
+                    pixelFormat = GL30.GL_DEPTH_STENCIL;
+                    pixelType = GL30.GL_UNSIGNED_INT_24_8;
+                    attachment = GL30.GL_DEPTH_STENCIL_ATTACHMENT;
+                } else if (srcFormat == GL30.GL_DEPTH32F_STENCIL8) {
+                    pixelFormat = GL30.GL_DEPTH_STENCIL;
+                    pixelType = GL30.GL_FLOAT_32_UNSIGNED_INT_24_8_REV;
+                    attachment = GL30.GL_DEPTH_STENCIL_ATTACHMENT;
+                } else if (srcFormat == GL30.GL_DEPTH_COMPONENT32F) {
+                    pixelFormat = GL11.GL_DEPTH_COMPONENT;
+                    pixelType = GL11.GL_FLOAT;
+                    attachment = GL30.GL_DEPTH_ATTACHMENT;
+                } else {
+                    pixelFormat = GL11.GL_DEPTH_COMPONENT;
+                    pixelType = GL11.GL_UNSIGNED_INT;
+                    attachment = GL30.GL_DEPTH_ATTACHMENT;
+                }
+
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, depthCopyTex);
+                GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, srcFormat, width, height, 0, pixelFormat, pixelType, (ByteBuffer) null);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL14.GL_TEXTURE_COMPARE_MODE, GL11.GL_NONE);
+
+                GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, depthCopyFbo);
+                // Clear stale attachment before attaching in case depth/stencil format switched
+                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_DEPTH_STENCIL_ATTACHMENT, GL11.GL_TEXTURE_2D, 0, 0);
+                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, attachment, GL11.GL_TEXTURE_2D, depthCopyTex, 0);
+                GL11.glDrawBuffer(GL11.GL_NONE);
+                GL11.glReadBuffer(GL11.GL_NONE);
+
+                int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+                if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
+                    destroyDepthCopyResources();
+                    return false;
+                }
+                depthCopyWidth = width;
+                depthCopyHeight = height;
+                depthCopyFormat = srcFormat;
+            }
+
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainTarget.frameBufferId);
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, depthCopyFbo);
+            GL30.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL11.GL_DEPTH_BUFFER_BIT, GL11.GL_NEAREST);
+            return true;
+        } finally {
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+        }
+    }
+
+    private static void destroyDepthCopyResources() {
+        if (depthCopyFbo != 0) {
+            GL30.glDeleteFramebuffers(depthCopyFbo);
+            depthCopyFbo = 0;
+        }
+        if (depthCopyTex != 0) {
+            GL11.glDeleteTextures(depthCopyTex);
+            depthCopyTex = 0;
+        }
+        depthCopyWidth = 0;
+        depthCopyHeight = 0;
+        depthCopyFormat = 0;
+    }
+
     private static final class BeamRenderTypes extends RenderType {
 
         private static float savedFogStart = 0.0f;
@@ -109,6 +299,23 @@ public final class FloodlightBeamShaders {
 
         private static final ShaderStateShard CUSTOM_BEAM_SHADER =
                 new ShaderStateShard(() -> BEAM_SHADER);
+
+        // Screen blending (1 - (1 - src) * (1 - dst)) for post-tonemap shaderpack pass:
+        // full volumetric lift against dark night sky with smooth HDR compression over already-lit grass/glass
+        private static final TransparencyStateShard SCREEN_TRANSPARENCY = new TransparencyStateShard(
+                "trd_floodlight_beam_screen",
+                () -> {
+                    RenderSystem.enableBlend();
+                    RenderSystem.blendFunc(
+                            GlStateManager.SourceFactor.ONE_MINUS_DST_COLOR,
+                            GlStateManager.DestFactor.ONE
+                    );
+                },
+                () -> {
+                    RenderSystem.disableBlend();
+                    RenderSystem.defaultBlendFunc();
+                }
+        );
 
         // Push shader fog far beyond render distance with positive span (fogEnd > fogStart avoids GLSL smoothstep NaN)
         private static final LayeringStateShard NO_FOG_STATE = new LayeringStateShard(
@@ -187,6 +394,63 @@ public final class FloodlightBeamShaders {
             );
         }
 
+        private static RenderType createShaderPostCone() {
+            return RenderType.create(
+                    "trd_floodlight_beam_shader_post_cone",
+                    DefaultVertexFormat.NEW_ENTITY,
+                    VertexFormat.Mode.QUADS,
+                    1536,
+                    false,
+                    false, // Screen blending is associative and commutative -> order-independent (zero CPU sort)
+                    CompositeState.builder()
+                            .setShaderState(CUSTOM_BEAM_SHADER)
+                            .setTransparencyState(SCREEN_TRANSPARENCY)
+                            .setWriteMaskState(COLOR_WRITE)
+                            .setCullState(NO_CULL)
+                            .setDepthTestState(LEQUAL_DEPTH_TEST)
+                            .setLayeringState(NO_FOG_STATE)
+                            .createCompositeState(false)
+            );
+        }
+
+        private static RenderType createShaderPostDisc() {
+            return RenderType.create(
+                    "trd_floodlight_beam_shader_post_disc",
+                    DefaultVertexFormat.NEW_ENTITY,
+                    VertexFormat.Mode.QUADS,
+                    1536,
+                    false,
+                    false,
+                    CompositeState.builder()
+                            .setShaderState(CUSTOM_BEAM_SHADER)
+                            .setTransparencyState(SCREEN_TRANSPARENCY)
+                            .setWriteMaskState(COLOR_WRITE)
+                            .setCullState(NO_CULL)
+                            .setDepthTestState(LEQUAL_DEPTH_TEST)
+                            .setLayeringState(NO_FOG_STATE)
+                            .createCompositeState(false)
+            );
+        }
+
+        private static RenderType createShaderPostArc() {
+            return RenderType.create(
+                    "trd_floodlight_arc_shader_post",
+                    DefaultVertexFormat.POSITION_COLOR,
+                    VertexFormat.Mode.QUADS,
+                    512,
+                    false,
+                    false,
+                    CompositeState.builder()
+                            .setShaderState(POSITION_COLOR_SHADER)
+                            .setTransparencyState(SCREEN_TRANSPARENCY)
+                            .setWriteMaskState(COLOR_WRITE)
+                            .setCullState(NO_CULL)
+                            .setDepthTestState(LEQUAL_DEPTH_TEST)
+                            .setLayeringState(NO_FOG_STATE)
+                            .createCompositeState(false)
+            );
+        }
+
         private static RenderType createShaderCone(ResourceLocation texture) {
             return RenderType.create(
                     "trd_floodlight_beam_iris_cone",
@@ -196,9 +460,9 @@ public final class FloodlightBeamShaders {
                     false,
                     false,
                     CompositeState.builder()
-                            .setShaderState(RENDERTYPE_EYES_SHADER)       // Iris gbuffers_spidereyes: zero alpha<0.1 discard
+                            .setShaderState(RENDERTYPE_EYES_SHADER)       // Vanilla eyes shader (no alpha<0.1 discard at AFTER_LEVEL)
                             .setTextureState(new TextureStateShard(texture, true, false))
-                            .setTransparencyState(TRANSLUCENT_TRANSPARENCY) // GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA
+                            .setTransparencyState(LIGHTNING_TRANSPARENCY)   // GL_SRC_ALPHA, GL_ONE: additive with texture alpha
                             .setWriteMaskState(COLOR_WRITE)                 // NO_DEPTH_WRITE
                             .setCullState(NO_CULL)                          // Both faces visible so stepping inside cone never culls walls
                             .setDepthTestState(LEQUAL_DEPTH_TEST)
@@ -218,9 +482,9 @@ public final class FloodlightBeamShaders {
                     false,
                     false,
                     CompositeState.builder()
-                            .setShaderState(RENDERTYPE_EYES_SHADER)       // Iris gbuffers_spidereyes: zero alpha<0.1 discard
+                            .setShaderState(RENDERTYPE_EYES_SHADER)       // Vanilla eyes shader (no alpha<0.1 discard at AFTER_LEVEL)
                             .setTextureState(new TextureStateShard(texture, true, false))
-                            .setTransparencyState(TRANSLUCENT_TRANSPARENCY) // GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA
+                            .setTransparencyState(LIGHTNING_TRANSPARENCY)   // GL_SRC_ALPHA, GL_ONE: additive with texture alpha
                             .setWriteMaskState(COLOR_WRITE)                 // NO_DEPTH_WRITE
                             .setCullState(NO_CULL)                          // Visible from front & behind
                             .setDepthTestState(LEQUAL_DEPTH_TEST)

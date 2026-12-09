@@ -12,6 +12,7 @@ uniform mat4 ProjMat;
 
 out vec3 vViewPos;
 out vec3 vViewNormal;
+out vec3 vRelPos;
 flat out vec3 vViewAxis;
 out vec4 vColor;
 out vec2 vUV;
@@ -32,6 +33,7 @@ void main() {
 
     vViewPos = viewPos.xyz;
     vViewNormal = mat3(ModelViewMat) * Normal;
+    vRelPos = Position;
     vViewAxis = axisLen > 1e-5 ? (viewAxis / axisLen) : vec3(0.0, 0.0, 1.0);
     vColor = Color;
     vUV = UV0;
