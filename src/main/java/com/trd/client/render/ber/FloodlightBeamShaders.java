@@ -12,6 +12,7 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.resources.ResourceLocation;
 import net.neoforged.neoforge.client.event.RegisterShadersEvent;
+import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL14;
@@ -52,11 +53,18 @@ public final class FloodlightBeamShaders {
     public static ShaderInstance BEAM_SHADER;
 
     // Cached optional shader uniforms (populated once on shader reload -> zero per-frame allocations)
+    private static Uniform UNIFORM_INV_PROJ_MAT;
     private static Uniform UNIFORM_SHADER_MODE;
     private static Uniform UNIFORM_BEAM_TIME;
     private static Uniform UNIFORM_ATMOSPHERE_FACTOR;
     private static Uniform UNIFORM_DEPTH_SOFT_ENABLED;
     private static Uniform UNIFORM_DEPTH_SCREEN_SIZE;
+    private static Uniform UNIFORM_CAMERA_WORLD_POS;
+    private static Uniform UNIFORM_BEAM_APEX;
+    private static Uniform UNIFORM_BEAM_AXIS;
+    private static Uniform UNIFORM_BEAM_PARAMS;
+    private static Uniform UNIFORM_BEAM_COLOR;
+    private static Uniform UNIFORM_BEAM_META;
 
     // Lightweight private FBO/texture for spec-compliant once-per-frame scene depth copy (primitive ints -> 0 allocs)
     private static int depthCopyFbo = 0;
@@ -68,6 +76,8 @@ public final class FloodlightBeamShaders {
     private static final RenderType VANILLA_CONE_TYPE = BeamRenderTypes.createVanillaCone();
     private static final RenderType VANILLA_DISC_TYPE = BeamRenderTypes.createVanillaDisc();
     private static final RenderType VANILLA_ARC_TYPE = BeamRenderTypes.createVanillaArc();
+    private static final RenderType SHADER_POST_VOLUME_TYPE = BeamRenderTypes.createShaderPostVolume(true);
+    private static final RenderType SHADER_POST_VOLUME_LEQUAL_TYPE = BeamRenderTypes.createShaderPostVolume(false);
     private static final RenderType SHADER_POST_CONE_TYPE = BeamRenderTypes.createShaderPostCone();
     private static final RenderType SHADER_POST_DISC_TYPE = BeamRenderTypes.createShaderPostDisc();
     private static final RenderType SHADER_POST_ARC_TYPE = BeamRenderTypes.createShaderPostArc();
@@ -92,11 +102,18 @@ public final class FloodlightBeamShaders {
                     ),
                     shader -> {
                         BEAM_SHADER = shader;
+                        UNIFORM_INV_PROJ_MAT = shader.getUniform("InvProjMat");
                         UNIFORM_SHADER_MODE = shader.getUniform("ShaderMode");
                         UNIFORM_BEAM_TIME = shader.getUniform("BeamTime");
                         UNIFORM_ATMOSPHERE_FACTOR = shader.getUniform("AtmosphereFactor");
                         UNIFORM_DEPTH_SOFT_ENABLED = shader.getUniform("DepthSoftEnabled");
                         UNIFORM_DEPTH_SCREEN_SIZE = shader.getUniform("DepthScreenSize");
+                        UNIFORM_CAMERA_WORLD_POS = shader.getUniform("CameraWorldPos");
+                        UNIFORM_BEAM_APEX = shader.getUniform("BeamApex");
+                        UNIFORM_BEAM_AXIS = shader.getUniform("BeamAxis");
+                        UNIFORM_BEAM_PARAMS = shader.getUniform("BeamParams");
+                        UNIFORM_BEAM_COLOR = shader.getUniform("BeamColor");
+                        UNIFORM_BEAM_META = shader.getUniform("BeamMeta");
                         resetPostLevelUniforms();
                     }
             );
@@ -154,10 +171,21 @@ public final class FloodlightBeamShaders {
     }
 
     /**
-     * Configures cached {@code trd:floodlight_beam} shaderpack uniforms (zero per-frame allocations).
+     * Single-pass analytical volumetric bounding-frustum RenderType for {@code AFTER_LEVEL}:
+     * draws inward-facing back faces with hardware {@code CULL} + Screen blending. When scene depth copy is
+     * active, uses {@code NO_DEPTH_TEST} so terrain/mobs entering the cone never carve cutout holes (exact
+     * analytical occlusion happens per-pixel against {@code Sampler0}).
      */
-    public static void setPostLevelUniforms(float shaderMode, float beamTime, float atmosphereFactor,
-                                            boolean depthSoftEnabled, int screenWidth, int screenHeight) {
+    public static RenderType postVolumeType(boolean depthSoftEnabled) {
+        return depthSoftEnabled ? SHADER_POST_VOLUME_TYPE : SHADER_POST_VOLUME_LEQUAL_TYPE;
+    }
+
+    /**
+     * Configures cached per-frame {@code trd:floodlight_beam} shaderpack uniforms (zero per-frame allocations).
+     */
+    public static void setPostLevelFrameUniforms(float shaderMode, float beamTime, float atmosphereFactor,
+                                                 boolean depthSoftEnabled, int screenWidth, int screenHeight,
+                                                 Matrix4f invProjMat, float camModX, float camModY, float camModZ) {
         if (UNIFORM_SHADER_MODE != null) {
             UNIFORM_SHADER_MODE.set(shaderMode);
         }
@@ -173,13 +201,44 @@ public final class FloodlightBeamShaders {
         if (UNIFORM_DEPTH_SCREEN_SIZE != null) {
             UNIFORM_DEPTH_SCREEN_SIZE.set((float) Math.max(1, screenWidth), (float) Math.max(1, screenHeight));
         }
+        if (UNIFORM_INV_PROJ_MAT != null && invProjMat != null) {
+            UNIFORM_INV_PROJ_MAT.set(invProjMat);
+        }
+        if (UNIFORM_CAMERA_WORLD_POS != null) {
+            UNIFORM_CAMERA_WORLD_POS.set(camModX, camModY, camModZ);
+        }
+    }
+
+    /**
+     * Configures cached per-segment analytical cone uniforms (zero per-frame allocations).
+     */
+    public static void setAnalyticalSegmentUniforms(float apexX, float apexY, float apexZ,
+                                                    float axisX, float axisY, float axisZ,
+                                                    float cosHalfAngle, float startDist, float endDist, float hitSurfaceFlag,
+                                                    float colR, float colG, float colB,
+                                                    float startMode, float endMode, float intensity, float isNeutralFlag) {
+        if (UNIFORM_BEAM_APEX != null) {
+            UNIFORM_BEAM_APEX.set(apexX, apexY, apexZ);
+        }
+        if (UNIFORM_BEAM_AXIS != null) {
+            UNIFORM_BEAM_AXIS.set(axisX, axisY, axisZ);
+        }
+        if (UNIFORM_BEAM_PARAMS != null) {
+            UNIFORM_BEAM_PARAMS.set(cosHalfAngle, startDist, endDist, hitSurfaceFlag);
+        }
+        if (UNIFORM_BEAM_COLOR != null) {
+            UNIFORM_BEAM_COLOR.set(colR, colG, colB);
+        }
+        if (UNIFORM_BEAM_META != null) {
+            UNIFORM_BEAM_META.set(startMode, endMode, intensity, isNeutralFlag);
+        }
     }
 
     /**
      * Resets optional shaderpack uniforms back to their vanilla defaults ({@code ShaderMode = 0.0}).
      */
     public static void resetPostLevelUniforms() {
-        setPostLevelUniforms(0.0f, 0.0f, 1.0f, false, 1, 1);
+        setPostLevelFrameUniforms(0.0f, 0.0f, 1.0f, false, 1, 1, null, 0.0f, 0.0f, 0.0f);
     }
 
     public static int getDepthCopyTexId() {
@@ -389,6 +448,25 @@ public final class FloodlightBeamShaders {
                             .setWriteMaskState(COLOR_WRITE)
                             .setCullState(NO_CULL)
                             .setDepthTestState(LEQUAL_DEPTH_TEST)
+                            .setLayeringState(NO_FOG_STATE)
+                            .createCompositeState(false)
+            );
+        }
+
+        private static RenderType createShaderPostVolume(boolean noDepthTest) {
+            return RenderType.create(
+                    noDepthTest ? "trd_floodlight_beam_analytical_volume" : "trd_floodlight_beam_analytical_volume_lequal",
+                    DefaultVertexFormat.NEW_ENTITY,
+                    VertexFormat.Mode.QUADS,
+                    1536,
+                    false,
+                    false, // Single-pass back-face analytical integration with Screen blend -> order-independent
+                    CompositeState.builder()
+                            .setShaderState(CUSTOM_BEAM_SHADER)
+                            .setTransparencyState(SCREEN_TRANSPARENCY)
+                            .setWriteMaskState(COLOR_WRITE)
+                            .setCullState(CULL) // Draw ONLY inward-facing back faces -> exactly 1 pixel evaluation inside & outside
+                            .setDepthTestState(noDepthTest ? NO_DEPTH_TEST : LEQUAL_DEPTH_TEST)
                             .setLayeringState(NO_FOG_STATE)
                             .createCompositeState(false)
             );
